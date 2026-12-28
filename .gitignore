@@ -1,0 +1,12 @@
+# окружение
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# рантайм-артефакты
+chemisim_lab.json
+
+# временное
+*.swp
+*.tmp

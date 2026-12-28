@@ -1,0 +1,7 @@
+# ChemicalSimulator — зависимости (Linux, Python 3.10+)
+numpy>=2.0
+numba>=0.60          # JIT-компиляция физических ядер (fallback: чистый NumPy)
+wgpu==0.18.1         # WebGPU → Vulkan backend (рендер)
+glfw>=2.5            # окно/ввод
+pillow>=10.0         # растеризация текста HUD
+pytest>=8.0          # тесты
