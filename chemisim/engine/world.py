@@ -13,13 +13,14 @@ import numpy as np
 from ..constants import (N_A, u_kg, m_e_kg, e_charge, k_B, R_gas, c,
                          HC_EV_NM)
 from ..elements import ELEMENTS, SYM_TO_Z, Z_TO_SYM, SPECTRAL_LINES, FLAME_BANDS
-from ..particles import Photon
+from ..particles import Photon, check_conservation
 from ..bonds import Molecule, Bond, bond_params, MOLECULE_ANGLES
-from ..nucleus import Nucleus
+from ..nucleus import Nucleus, DECAY_TABLE
+from ..chemistry import REACTIONS, reaction_enthalpy_kJmol
 from .soa import SoAState, KIND_ATOM, KIND_ION, KIND_ELECTRON
 from .kernels import (build_neighbor_pairs, lj_force_accum, coulomb_force_accum,
                       morse_bond_force, vv_position_update, vv_velocity_update,
-                      berendsen_thermostat, wall_force, HAS_NUMBA)
+                      berendsen_thermostat, wall_force, step_verlet_nb, HAS_NUMBA)
 from .lods import LODManager, Mode
 
 # глубины ЛДж ε = ΔH_атомизации/(8.61·N_A) — энергия когезии ГЦК на атом
@@ -171,6 +172,20 @@ class World:
         self.thermostat_on = True      # диагностика/режимы: термостат Берендсена
         self._pending_photons = []
         self._electron_budget = 0.0
+        # кэши горячего пути (500 шагов/кадр — Python-накладные режутся)
+        self._t_cached = None          # температура с последнего шага динамики
+        self._mol_fp = None            # отпечаток для кэша molecules()
+        self._mol_cache = None
+        self._byf_fp = None            # кэш словаря формула→молекулы (реакции)
+        self._byf_cache = None
+        self._ion_fp = None            # кэш списков ионов H+/OH-/Ag+/Cl-
+        self._h_ions = []
+        self._oh_ions = []
+        self._ag_ions = []
+        self._cl_ions = []
+        self._decay_fp = None          # отпечаток для кэша кандидатов распада
+        self._decay_idx = []
+        self._n_electrons = 0          # счётчик свободных электронов (гейт)
 
     # ══════════════════════ ПОСТРОЕНИЕ ══════════════════════
     @staticmethod
@@ -310,7 +325,7 @@ class World:
             # лёгкие атомы (H, He, Li…): ядро ЛДж жёсткое → подшаги, чтобы
             # интегратор Верле оставался стабильным (dt·ω < 2)
             light = (self.soa.mass[:n] < 3e-27).any()
-            nsub = self.nsub_override if self.nsub_override else (4 if light else 1)
+            nsub = self.nsub_override if self.nsub_override else (2 if light else 1)
             sdt = dt_s / nsub
             # 1-2 соседи по связям: исключаются из ЛДж (их описывает Морзе)
             if len(self.bond_ij):
@@ -318,30 +333,53 @@ class World:
                 bj = self.bond_ij[:, 1]
                 bkey = (np.minimum(bi, bj) * n + np.maximum(bi, bj)).astype(np.int64)
             else:
+                bi = np.zeros(0, dtype=np.int64)
+                bj = np.zeros(0, dtype=np.int64)
                 bkey = np.zeros(0, dtype=np.int64)
-            for _ in range(nsub):
-                # правильный скоростной Верле: сила пересчитывается ПОСЛЕ
-                # сдвига позиций (a_{n+1}) — старая схема с a_{n−1} была
-                # линейно неустойчивой и впрыскивала энергию в лёгкие атомы
-                self._accumulate_forces(self.soa.acc[:n], n, bkey)      # F(x_n)
-                vv_position_update(self.soa.pos[:n], self.soa.vel[:n],
-                                   self.soa.acc[:n], sdt,
-                                   mass=self.soa.mass[:n])
-                self._accumulate_forces(self.soa.old_acc[:n], n, bkey)  # F(x_{n+1})
-                vv_velocity_update(self.soa.vel[:n], self.soa.acc[:n],
-                                   self.soa.old_acc[:n], sdt,
-                                   mass=self.soa.mass[:n])
-                self.soa.acc[:n] = 0.0
-                self.soa.old_acc[:n] = 0.0
-                # электроны: адиабатическое ускорение (лёгкие частицы)
-                self._electron_dynamics(sdt)
-                # термостат/нагрев
-                self._apply_heat(sdt)
-                if self.thermostat_on:
-                    berendsen_thermostat(self.soa.vel[:self.soa.n],
-                                         self.soa.mass[:self.soa.n],
-                                         self.t_target_K, self.temperature_K(), sdt,
-                                         tau=2e-12)
+            self._n_electrons = int(np.count_nonzero(
+                self.soa.kind[:n] == KIND_ELECTRON))
+            # БЫСТРЫЙ ПУТЬ (numba): вся динамика — один nopython-вызов на шаг.
+            # Применяется для малых систем без свободных электронов (их
+            # адиабатическое ускорение остаётся в Python-цикле подшагов).
+            if HAS_NUMBA and n <= 512 and self._n_electrons == 0:
+                cutoff = 3.5 * float(np.max(self.soa.sigma_nm[:n])) * 1e-9
+                excl = np.zeros(n * n, dtype=np.bool_)
+                if len(bkey):
+                    excl[bkey] = True
+                self._t_cached = step_verlet_nb(
+                    self.soa.pos[:n], self.soa.vel[:n], self.soa.acc[:n],
+                    self.soa.old_acc[:n], self.soa.mass[:n],
+                    self.soa.eps_eV[:n], self.soa.sigma_nm[:n],
+                    self.soa.charge[:n],
+                    bi, bj, self.bond_de, self.bond_r0, excl, cutoff, self.box,
+                    sdt, nsub, self.thermostat_on, self.t_target_K, 2e-12,
+                    self.heat_flux_W)
+            else:
+                for _ in range(nsub):
+                    # правильный скоростной Верле: сила пересчитывается ПОСЛЕ
+                    # сдвига позиций (a_{n+1}) — старая схема с a_{n−1} была
+                    # линейно неустойчивой и впрыскивала энергию в лёгкие атомы
+                    self._accumulate_forces(self.soa.acc[:n], n, bkey)      # F(x_n)
+                    vv_position_update(self.soa.pos[:n], self.soa.vel[:n],
+                                       self.soa.acc[:n], sdt,
+                                       mass=self.soa.mass[:n])
+                    self._accumulate_forces(self.soa.old_acc[:n], n, bkey)  # F(x_{n+1})
+                    vv_velocity_update(self.soa.vel[:n], self.soa.acc[:n],
+                                       self.soa.old_acc[:n], sdt,
+                                       mass=self.soa.mass[:n])
+                    self.soa.acc[:n] = 0.0
+                    self.soa.old_acc[:n] = 0.0
+                    # электроны: адиабатическое ускорение (лёгкие частицы)
+                    self._electron_dynamics(sdt)
+                    # термостат/нагрев
+                    self._apply_heat(sdt)
+                    if self.thermostat_on:
+                        berendsen_thermostat(self.soa.vel[:self.soa.n],
+                                             self.soa.mass[:self.soa.n],
+                                             self.t_target_K,
+                                             self.temperature_K(), sdt,
+                                             tau=2e-12)
+                self._t_cached = None
         # 3. фотоны
         self._step_photons(dt_s)
         # 4. реакции и распады
@@ -373,6 +411,8 @@ class World:
 
     def _electron_dynamics(self, dt_s: float):
         """Свободные электроны: движение к ближайшему катиону (прибл. БО)."""
+        if self._n_electrons == 0:       # быстрый гейт: np.nonzero не нужен
+            return
         idxs = np.nonzero(self.soa.kind[:self.soa.n] == KIND_ELECTRON)[0]
         if len(idxs) == 0:
             return
@@ -455,7 +495,14 @@ class World:
 
     # ══════════════════════ РЕАКЦИИ ══════════════════════
     def molecules(self) -> list:
-        """Связные компоненты графа связей → молекулы."""
+        """Связные компоненты графа связей → молекулы.
+
+        Кэшируется по отпечатку (n, связи): при 500 шагах/кадр union-find на
+        Python стоит миллисекунды — кэш сводит к хэшу байтов связей."""
+        bkey_bytes = self.bond_ij.tobytes() if len(self.bond_ij) else b""
+        fp = (self.soa.n, hash(bkey_bytes))
+        if fp == self._mol_fp and self._mol_cache is not None:
+            return self._mol_cache
         n = self.soa.n
         parent = list(range(n))
 
@@ -488,6 +535,8 @@ class World:
                 hill += s + (str(cnt[s]) if cnt[s] > 1 else "")
             out.append({"indices": idx_list, "formula": hill,
                         "center": self.soa.pos[idx_list].mean(axis=0)})
+        self._mol_fp = fp
+        self._mol_cache = out
         return out
 
     def replace_molecules(self, remove_indices: list, new: list):
@@ -531,13 +580,18 @@ class World:
 
     def _step_reactions(self, dt_s: float):
         """Запуск реакций по шаблонам с проверкой Ea и стехиометрии."""
-        t = self.temperature_K()
+        # температура берётся из кэша (numa-путь считает её внутри ядра)
+        t = self._t_cached if self._t_cached is not None else self.temperature_K()
         # 1. горение H2/CH4/C2H5OH/C в присутствии O2
-        from ..chemistry import REACTIONS, reaction_enthalpy_kJmol
         comps = self.molecules()
-        by_f = {}
-        for c in comps:
-            by_f.setdefault(c["formula"], []).append(c)
+        if self._byf_fp != self._mol_fp:
+            by_f = {}
+            for c in comps:
+                by_f.setdefault(c["formula"], []).append(c)
+            self._byf_fp = self._mol_fp
+            self._byf_cache = by_f
+        else:
+            by_f = self._byf_cache
         for fuel, (need_o2, prod_list, t_ign) in {
             "H2": (1, ["H2O", "H2O"], 850.0),
             "CH4": (2, ["CO2", "H2O", "H2O"], 810.0),
@@ -561,10 +615,21 @@ class World:
                 break
 
         # 2. нейтрализация H+ + OH- → H2O (ионы — свободные заряженные атомы)
-        h_ions = [i for i in range(self.soa.n)
-                  if self.soa.elem[i] == 1 and self.soa.charge[i] > 0.9]
-        oh_ions = [i for i in range(self.soa.n)
-                   if self.soa.elem[i] == 8 and self.soa.charge[i] < -0.9]
+        # Ионные списки кэшируются по (n, elem, charge): без кэша два
+        # list comprehension по всем атомам стоили ~50 мкс на каждом шаге.
+        n = self.soa.n
+        ifp = (n, hash(self.soa.elem[:n].tobytes()),
+               hash(self.soa.charge[:n].tobytes()))
+        if ifp != self._ion_fp:
+            elem = self.soa.elem[:n]
+            ch = self.soa.charge[:n]
+            self._ion_fp = ifp
+            self._h_ions = [i for i in range(n) if elem[i] == 1 and ch[i] > 0.9]
+            self._oh_ions = [i for i in range(n) if elem[i] == 8 and ch[i] < -0.9]
+            self._ag_ions = [i for i in range(n) if elem[i] == 47 and ch[i] > 0.9]
+            self._cl_ions = [i for i in range(n) if elem[i] == 17 and ch[i] < -0.9]
+        h_ions = list(self._h_ions)
+        oh_ions = list(self._oh_ions)
         while h_ions and oh_ions:
             hi, oi = h_ions.pop(), oh_ions.pop()
             if self.rng.random() > 0.5:
@@ -572,10 +637,8 @@ class World:
             self._neutralize(hi, [oi])
 
         # 3. осаждение Ag+ + Cl- → AgCl
-        ag = [i for i in range(self.soa.n)
-              if self.soa.elem[i] == 47 and self.soa.charge[i] > 0.9]
-        cl = [i for i in range(self.soa.n)
-              if self.soa.elem[i] == 17 and self.soa.charge[i] < -0.9]
+        ag = list(self._ag_ions)
+        cl = list(self._cl_ions)
         while ag and cl:
             ai, ci = ag.pop(), cl.pop()
             if self.rng.random() > 0.5:
@@ -591,7 +654,6 @@ class World:
         self._step_electrolysis(dt_s)
 
     def _burn(self, fuel_comp, o2_comp, fuel, need_o2, prod_list):
-        from ..chemistry import reaction_enthalpy_kJmol
         reactants = {fuel: 1, "O2": need_o2}
         products = {"H2O": 2} if fuel == "H2" else {
             "CO2": 1, "H2O": 2} if fuel == "CH4" else {
@@ -665,13 +727,27 @@ class World:
 
     # ══════════════════════ РАСПАДЫ ══════════════════════
     def _step_decays(self, dt_s: float):
-        """Радиоактивные распады нестабильных изотопов p = 1−exp(−ln2·dt/T½)."""
-        from ..nucleus import DECAY_TABLE, Nucleus
-        from ..particles import check_conservation
-        for k in range(self.soa.n):
+        """Радиоактивные распады нестабильных изотопов p = 1−exp(−ln2·dt/T½).
+
+        Кандидаты (атомы, чей (Z,A) есть в DECAY_TABLE) кэшируются по
+        отпечатку (n, elem, mass): в демо-сцене кандидатов ноль — распады
+        бесплатны, Python-цикл по всем атомам на каждом шаге убран."""
+        fp = (self.soa.n,
+              hash(self.soa.elem[:self.soa.n].tobytes()),
+              hash(self.soa.mass[:self.soa.n].tobytes()))
+        if fp != self._decay_fp:
+            idx = []
+            for k in range(self.soa.n):
+                z = int(self.soa.elem[k])
+                if z <= 0 or self.soa.charge[k] != 0:
+                    continue
+                a = round(self.soa.mass[k] / u_kg)
+                if (z, a) in DECAY_TABLE:
+                    idx.append(k)
+            self._decay_fp = fp
+            self._decay_idx = idx
+        for k in self._decay_idx:
             z = int(self.soa.elem[k])
-            if z <= 0 or self.soa.charge[k] != 0:
-                continue
             sym = Z_TO_SYM[z]
             # массовое число атома: массу/1 u (грубо), или из изотопного состава
             a = round(self.soa.mass[k] / u_kg)

@@ -48,8 +48,18 @@ class PhysicsThread(threading.Thread):
             t0 = time.perf_counter()
             with self.lock:
                 app.update_lod()
-                for _ in range(max(1, app.steps_per_frame)):
-                    app.world.step(app.sim_dt)
+            # физика МЕЛКИМИ батчами (≤20 шагов): замок отпускается между
+            # батчами — рендер и события мыши/клавиш не голодают (раньше
+            # замок держался 500 шагов подряд → интерфейс «люто тормозил»)
+            total = max(1, app.steps_per_frame)
+            done = 0
+            while done < total and not self._stop:
+                with self.lock:
+                    m = min(20, total - done)
+                    for _ in range(m):
+                        app.world.step(app.sim_dt)
+                    done += m
+                time.sleep(0.0)          # отдать GIL рендеру/событиям
             # ограничение загрузки CPU: дать рендеру кадры
             dt_c = time.perf_counter() - t0
             time.sleep(max(0.0, min(0.004, 0.016 - dt_c) * 0.5))
@@ -64,7 +74,8 @@ class LabApp:
         self.width, self.height = width, height
         self.world = self._build_world(demo, seed, name)
         self.sim_dt = 2e-15
-        self.steps_per_frame = 500
+        self.steps_per_frame = 120    # время симуляции на кадр (0.24 пс);
+                                      # 120 × 98 мкс ≈ 12 мс физики — 60 FPS
         self.paused = False
         self.instruments = build_instrument_set()
         self.ctx = RenderContext(width, height, headless=headless)
@@ -109,7 +120,9 @@ class LabApp:
             w.add_atom("Na", (16 + k * 2, 6 + k, 16 + k))
         from ..materials import CrystalLattice, FCC         # ГЦК-кристалл аргона
         lat = CrystalLattice(FCC, math.sqrt(2) * 0.188)
-        for p in lat.build_positions(3, 3, 3):
+        # 2×2×2 блока = 32 атома: компактный кристаллик для демо (3×3×3=108
+        # давал 5.8k пар внутри отсечки ЛДж — ядро физики съедало кадр)
+        for p in lat.build_positions(2, 2, 2):
             w.add_atom("Ar", (3 + p[0], 3 + p[1], 3 + p[2]))
         w._thermalize_indices(list(range(w.soa.n)), 300.0)
 
@@ -151,7 +164,7 @@ class LabApp:
             self._msg = "пауза" if self.paused else "пуск"
         elif key in ("[", "]"):
             self.steps_per_frame = int(np.clip(
-                self.steps_per_frame * (10 if key == "]" else 0.1), 10, 100000))
+                self.steps_per_frame * (10 if key == "]" else 0.1), 10, 5000))
             self._msg = f"ускорение времени: {self.steps_per_frame} шагов/кадр"
         elif key in ("r", "R"):
             with self.lock:
@@ -298,6 +311,12 @@ class LabApp:
                 self.camera._update_eye()
             self.renderer.draw(self.world, lod, self.camera,
                                status=status, panel=panel, passport=passport)
+        # диагностика производительности — раз в 2 секунды в лог
+        if self.frame_i % 120 == 0:
+            print(f"[lab] FPS={self.fps:5.1f} N={self.world.soa.n} "
+                  f"mode={self.world.lod.mode_name} "
+                  f"T={self.world.temperature_K():.0f}K "
+                  f"steps/frame={self.steps_per_frame}", flush=True)
 
     def run(self, frames: int = None):
         """frames=None — бесконечный цикл (окно); иначе — N кадров и выход."""

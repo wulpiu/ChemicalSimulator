@@ -214,3 +214,190 @@ def berendsen_thermostat(vel, mass, t_target_K, t_current_K, dt, tau=0.5):
         return
     lam = math.sqrt(1.0 + (dt / tau) * (t_target_K / t_current_K - 1.0))
     vel *= min(max(lam, 0.5), 1.5)
+
+
+# =============================================================================
+# NUMBA-МЕГАЯДРО: вся динамика малой системы (N <= 512) за один вызов
+# =============================================================================
+# Причина существования: numpy-фолбэки выше используют np.add.at (scatter
+# ~50 мкс/вызов) и ~8 вызовов на подшаг — при 500 шагах/кадр это ~200 мс
+# физики на кадр (UI "люто тормозил"). Здесь всё считается за ОДИН nopython-
+# вызов на шаг: O(N²) пары, ЛДж (сдвиг на отсечке + 1-2 исключение), Кулон
+# со смягчением, связи Морзе, стенки, двухфазный Верле, нагрев, Берендсен.
+# Формулы 1-в-1 совпадают с numpy-фолбэками (тесты на консервацию/стабильность
+# проходят по обоим путям).
+try:                                     # pragma: no cover
+    from ..constants import k_B as K_B
+except Exception:                        # pragma: no cover
+    K_B = 1.380649e-23
+
+
+@njit(cache=True, boundscheck=False, fastmath=True)
+def _forces_nb_inner(pos, out, eps_eV, sigma_nm, charge, bond_i, bond_j,
+                     bond_de, bond_r0, excl, cutoff, cutoff2, soft2, box):
+    """Все силы при ТЕКУЩИХ позициях: ЛДж+Кулон (пары) + Морзе + стенки.
+
+    excl — bool-матрица (n*n): True для 1-2 пар, исключённых из ЛДж.
+    Поиск исключения — O(1) по ключу i*n+j вместо линейного скана."""
+    n = pos.shape[0]
+    nb = bond_i.shape[0]
+    # парные силы: ЛДж (со сдвигом и 1-2 исключением) + Кулон со смягчением
+    for i in range(n):
+        xi = pos[i, 0]
+        yi = pos[i, 1]
+        zi = pos[i, 2]
+        eps_i = eps_eV[i]
+        sig_i = sigma_nm[i]
+        qi = charge[i]
+        base = i * n
+        for j in range(i + 1, n):
+            dx = xi - pos[j, 0]
+            dy = yi - pos[j, 1]
+            dz = zi - pos[j, 2]
+            r2 = dx * dx + dy * dy + dz * dz
+            if r2 >= cutoff2 or r2 < 1e-24:
+                continue
+            r = math.sqrt(r2)
+            fx = 0.0
+            fy = 0.0
+            fz = 0.0
+            if not excl[base + j]:        # 1-2 соседи по связям — только Морзе
+                s = 0.5 * (sig_i + sigma_nm[j]) * 1e-9
+                ei = eps_i if eps_i > 0.0 else 0.0
+                ej = eps_eV[j] if eps_eV[j] > 0.0 else 0.0
+                eps = math.sqrt(ei * ej) * E_CHARGE
+                inv_r2 = 1.0 / r2
+                sr2 = s * s * inv_r2
+                sr6 = sr2 * sr2 * sr2
+                sr12 = sr6 * sr6
+                fm = 24.0 * eps * (2.0 * sr12 - sr6) * inv_r2
+                src2 = s * s / cutoff2
+                src6 = src2 * src2 * src2
+                f_rc = 24.0 * eps * (2.0 * src6 * src6 - src6) / cutoff2
+                fm -= f_rc * (cutoff / r)
+                fx += dx * fm
+                fy += dy * fm
+                fz += dz * fm
+            qq = qi * charge[j]
+            if qq > 1e-30 or qq < -1e-30:
+                rp = r2 + soft2
+                inv_r = 1.0 / math.sqrt(rp)
+                inv_r3 = inv_r * inv_r * inv_r
+                cm = K_COUL * qq * E_CHARGE * E_CHARGE * inv_r3
+                fx += dx * cm
+                fy += dy * cm
+                fz += dz * cm
+            out[i, 0] += fx
+            out[i, 1] += fy
+            out[i, 2] += fz
+            out[j, 0] -= fx
+            out[j, 1] -= fy
+            out[j, 2] -= fz
+    # связи Морзе
+    for k in range(nb):
+        i = bond_i[k]
+        j = bond_j[k]
+        dx = pos[i, 0] - pos[j, 0]
+        dy = pos[i, 1] - pos[j, 1]
+        dz = pos[i, 2] - pos[j, 2]
+        r2 = dx * dx + dy * dy + dz * dz
+        if r2 < 1e-24:
+            r2 = 1e-24
+        r = math.sqrt(r2)
+        x = 17.0 * (r * 1e9 - bond_r0[k])
+        ex = math.exp(-x)
+        fm = -2.0 * 17.0e9 * bond_de[k] * E_CHARGE * ex * (1.0 - ex)
+        fr = fm / r
+        out[i, 0] += dx * fr
+        out[i, 1] += dy * fr
+        out[i, 2] += dz * fr
+        out[j, 0] -= dx * fr
+        out[j, 1] -= dy * fr
+        out[j, 2] -= dz * fr
+    # мягкие стенки сосуда
+    for i in range(n):
+        for a in range(3):
+            if pos[i, a] < 0.0:
+                out[i, a] += -pos[i, a] * 50.0
+            elif pos[i, a] > box[a]:
+                out[i, a] += (box[a] - pos[i, a]) * 50.0
+
+
+@njit(cache=True, boundscheck=False, fastmath=True)
+def step_verlet_nb(pos, vel, acc, old, mass, eps_eV, sigma_nm, charge,
+                   bond_i, bond_j, bond_de, bond_r0, excl, cutoff, box,
+                   sdt, nsub, thermostat_on, t_target, tau, heat_w):
+    """nsub подшагов двухфазного скоростного Верле в одном nopython-вызове.
+
+    Возвращает температуру после последнего подшага (для кэша world,
+    чтобы _step_reactions не считала kinetic_energy повторно)."""
+    n = pos.shape[0]
+    cutoff2 = cutoff * cutoff
+    soft2 = 0.04e-9 * 0.04e-9
+    t_cur = t_target
+    for _ in range(nsub):
+        # F(x_n) в acc
+        for i in range(n):
+            acc[i, 0] = 0.0
+            acc[i, 1] = 0.0
+            acc[i, 2] = 0.0
+        _forces_nb_inner(pos, acc, eps_eV, sigma_nm, charge, bond_i, bond_j,
+                         bond_de, bond_r0, excl, cutoff, cutoff2, soft2, box)
+        # x_{n+1} = x + v*dt + a*dt²/2
+        hdt2 = 0.5 * sdt * sdt
+        for i in range(n):
+            inv = 1.0 / mass[i]
+            pos[i, 0] += vel[i, 0] * sdt + acc[i, 0] * inv * hdt2
+            pos[i, 1] += vel[i, 1] * sdt + acc[i, 1] * inv * hdt2
+            pos[i, 2] += vel[i, 2] * sdt + acc[i, 2] * inv * hdt2
+        # F(x_{n+1}) в old — сила ПЕРЕСЧИТЫВАЕТСЯ после сдвига позиций
+        for i in range(n):
+            old[i, 0] = 0.0
+            old[i, 1] = 0.0
+            old[i, 2] = 0.0
+        _forces_nb_inner(pos, old, eps_eV, sigma_nm, charge, bond_i, bond_j,
+                         bond_de, bond_r0, excl, cutoff, cutoff2, soft2, box)
+        # v_{n+1} = v + (a_n + a_{n+1})*dt/2
+        hdt = 0.5 * sdt
+        for i in range(n):
+            inv = 1.0 / mass[i]
+            vel[i, 0] += (acc[i, 0] + old[i, 0]) * inv * hdt
+            vel[i, 1] += (acc[i, 1] + old[i, 1]) * inv * hdt
+            vel[i, 2] += (acc[i, 2] + old[i, 2]) * inv * hdt
+        # внешний нагрев/охлаждение (горелка/криостат)
+        if heat_w != 0.0:
+            e_kin = 0.0
+            for i in range(n):
+                e_kin += 0.5 * mass[i] * (vel[i, 0] ** 2 + vel[i, 1] ** 2
+                                          + vel[i, 2] ** 2)
+            if e_kin > 1e-30:
+                de = heat_w * sdt
+                sc = math.sqrt((e_kin + de) / e_kin)
+                if sc < 0.01:
+                    sc = 0.01
+                for i in range(n):
+                    vel[i, 0] *= sc
+                    vel[i, 1] *= sc
+                    vel[i, 2] *= sc
+        # термостат Берендсена (T считается внутри — без Python-вызова)
+        e_kin = 0.0
+        for i in range(n):
+            e_kin += 0.5 * mass[i] * (vel[i, 0] ** 2 + vel[i, 1] ** 2
+                                      + vel[i, 2] ** 2)
+        t_cur = 2.0 * e_kin / (3.0 * n * K_B)
+        if thermostat_on and t_target > 0.0 and t_cur > 0.0:
+            lam = math.sqrt(1.0 + (sdt / tau) * (t_target / t_cur - 1.0))
+            if lam > 0.0:
+                for i in range(n):
+                    vel[i, 0] *= lam
+                    vel[i, 1] *= lam
+                    vel[i, 2] *= lam
+    # пост-условие numpy-пути: буферы сил после шага обнулены
+    for i in range(n):
+        acc[i, 0] = 0.0
+        acc[i, 1] = 0.0
+        acc[i, 2] = 0.0
+        old[i, 0] = 0.0
+        old[i, 1] = 0.0
+        old[i, 2] = 0.0
+    return t_cur
